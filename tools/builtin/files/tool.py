@@ -22,6 +22,7 @@ from typing import Any, Optional
 
 from agent.file_safety import get_nt_namespace_error, get_read_block_error, is_blocked_device_path
 from tools.results import GUARDRAIL_REFUSAL_KEY
+from tools.user_device.routes import current_machine_shell
 from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, PatchShape, patch_shape
 from tools.builtin.files.binary import has_binary_extension, is_sqlite_database
 from tools.skill_provenance import is_background_review
@@ -354,8 +355,12 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
     # thread may have killed it, and an eviction (degraded backend, sandbox image switch) drops it
     # without touching this cache, so a fresh env under the same key must not inherit the dead one.
     # An env on a backend other than the planned one is never reused (``_cached_env_on_backend``).
+    # Named SSH callers share the transport, but each shell has its own PATH.
+    # Keep executable lookups on a call-local wrapper around the live environment.
+    shell = current_machine_shell.get()
+    private_shell = shell is not None and shell.env_task == raw_task_id
     with _file_ops_lock:
-        cached = _file_ops_cache.get(task_id)
+        cached = None if private_shell else _file_ops_cache.get(task_id)
     if cached is not None:
         with _env_lock:
             live = _cached_env_on_backend(task_id, backends)
@@ -399,8 +404,9 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
             logger.info("%s environment ready for task %s", env_type, task_id[:8])
 
     file_ops = ShellFileOperations(terminal_env)
-    with _file_ops_lock:
-        _file_ops_cache[task_id] = file_ops
+    if not private_shell:
+        with _file_ops_lock:
+            _file_ops_cache[task_id] = file_ops
     return file_ops
 
 
@@ -1212,10 +1218,13 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
     """Search for content or files."""
     try:
         offset, limit = normalize_search_pagination(offset, limit)
+        # Negative context searches like 0; normalize so the repeat key agrees.
+        if isinstance(context, int) and context < 0:
+            context = 0
 
-        # Pagination args (and order) are part of the key so paging through truncated
-        # results doesn't trip the repeated-search guard.
-        search_key = ("search", pattern, target, str(path), file_glob or "", limit, offset, order)
+        # Only include options that affect the result for this search mode.
+        shape = (output_mode, context if output_mode == "content" else 0) if target == "content" else None
+        search_key = ("search", pattern, target, str(path), file_glob or "", limit, offset, order, shape)
         with _read_tracker_lock:
             task_data = _read_tracker.setdefault(task_id, {
                 "last_key": None, "consecutive": 0, "read_history": set()})
